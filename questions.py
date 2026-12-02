@@ -13,8 +13,8 @@ QUESTIONS = [
     },
     {
         "id": "q3",
-        "label": "Du kannst nur eine einzige Person aussuchen. Wer hat dein Jahr am meisten geprägt?",
-        "hint": "Ein Foto von euch beiden zählt auch.",
+        "label": "Worauf hättest du 2026 am meisten verzichten können?",
+        "hint": "Ein Foto, ein Screenshot oder ein Symbolbild, alles zählt.",
     },
     {
         "id": "q4",
