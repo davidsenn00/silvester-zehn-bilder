@@ -9,18 +9,14 @@ from datetime import date
 import streamlit as st
 
 from questions import QUESTIONS
-from storage import Store, credentials, name_key
+from storage import Store, name_key
 
 st.set_page_config(page_title="Unser Jahr in zehn Bildern", layout="centered")
 
 
 @st.cache_resource
 def store() -> Store:
-    google = st.secrets["google"]
-    creds = credentials(
-        google["client_id"], google["client_secret"], google["refresh_token"]
-    )
-    return Store(creds, st.secrets["sheet_id"], st.secrets["drive_folder_id"])
+    return Store(st.secrets["supabase_url"], st.secrets["supabase_key"])
 
 
 @st.cache_data(ttl=20, show_spinner=False)

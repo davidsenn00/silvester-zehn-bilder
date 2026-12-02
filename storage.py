@@ -1,37 +1,24 @@
-"""Answers in a Google Sheet, photos in a Google Drive folder, both under the host's account."""
+"""Answers and photos in a private Supabase Storage bucket.
 
+Each person's answers are one JSON file under `answers/`, each photo one JPEG under `photos/`.
+"""
+
+import hashlib
 import io
+import json
+import uuid
 from datetime import UTC, datetime
 
-import gspread
-from google.oauth2.credentials import Credentials
-from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseUpload
+import requests
 from PIL import Image, ImageOps
 from pillow_heif import register_heif_opener
 
 register_heif_opener()
 
-SCOPES = [
-    "https://www.googleapis.com/auth/drive",
-    "https://www.googleapis.com/auth/spreadsheets",
-]
-TOKEN_URI = "https://oauth2.googleapis.com/token"
-HEADER = ["name", "question_id", "text", "file_id", "updated_at"]
+BUCKET = "silvester"
 MAX_SIDE = 2200
 JPEG_QUALITY = 86
-
-
-def credentials(client_id: str, client_secret: str, refresh_token: str) -> Credentials:
-    """OAuth credentials of the host's Google account from a stored refresh token."""
-    return Credentials(
-        None,
-        refresh_token=refresh_token,
-        token_uri=TOKEN_URI,
-        client_id=client_id,
-        client_secret=client_secret,
-        scopes=SCOPES,
-    )
+TIMEOUT = 30
 
 
 def name_key(name: str) -> str:
@@ -49,48 +36,100 @@ def shrink(data: bytes) -> bytes:
 
 
 class Store:
-    """Read and write answers and photos.
+    """Read and write answers and photos through the Supabase Storage API."""
 
-    Each answer is one row of the worksheet `answers` with the columns of HEADER.
-    """
+    def __init__(self, url: str, key: str):
+        self.base = f"{url.rstrip('/')}/storage/v1"
+        self.session = requests.Session()
+        self.session.headers["apikey"] = key
+        # Legacy service_role keys are JWTs and also go in the Authorization header,
+        # the newer sb_secret_ keys only in the apikey header.
+        if key.startswith("eyJ"):
+            self.session.headers["Authorization"] = f"Bearer {key}"
+        self._ensure_bucket()
 
-    def __init__(self, creds: Credentials, sheet_id: str, folder_id: str):
-        self.folder_id = folder_id
-        self.drive = build("drive", "v3", credentials=creds, cache_discovery=False)
-        spreadsheet = gspread.authorize(creds).open_by_key(sheet_id)
-        try:
-            self.sheet = spreadsheet.worksheet("answers")
-        except gspread.WorksheetNotFound:
-            self.sheet = spreadsheet.add_worksheet(
-                "answers", rows=1000, cols=len(HEADER)
-            )
-        if self.sheet.row_values(1) != HEADER:
-            self.sheet.update(range_name="A1:E1", values=[HEADER])
+    def _ensure_bucket(self) -> None:
+        response = self.session.get(f"{self.base}/bucket/{BUCKET}", timeout=TIMEOUT)
+        if response.ok:
+            return
+        created = self.session.post(
+            f"{self.base}/bucket",
+            json={"id": BUCKET, "name": BUCKET, "public": False},
+            timeout=TIMEOUT,
+        )
+        created.raise_for_status()
+
+    def _put(self, path: str, data: bytes, content_type: str) -> None:
+        response = self.session.post(
+            f"{self.base}/object/{BUCKET}/{path}",
+            data=data,
+            headers={"Content-Type": content_type, "x-upsert": "true"},
+            timeout=TIMEOUT,
+        )
+        response.raise_for_status()
+
+    def _get(self, path: str) -> bytes:
+        response = self.session.get(
+            f"{self.base}/object/{BUCKET}/{path}", timeout=TIMEOUT
+        )
+        response.raise_for_status()
+        return response.content
+
+    @staticmethod
+    def _answers_path(name: str) -> str:
+        digest = hashlib.sha1(name_key(name).encode()).hexdigest()[:16]
+        return f"answers/{digest}.json"
+
+    def _person(self, name: str) -> dict:
+        response = self.session.get(
+            f"{self.base}/object/{BUCKET}/{self._answers_path(name)}", timeout=TIMEOUT
+        )
+        if response.status_code in (400, 404):
+            return {"name": name.strip(), "answers": {}}
+        response.raise_for_status()
+        return response.json()
 
     def rows(self) -> list[dict]:
-        """All answer rows as dicts with the keys of HEADER."""
-        return self.sheet.get_all_records(expected_headers=HEADER)
+        """All answers as dicts with the keys name, question_id, text, file_id."""
+        listing = self.session.post(
+            f"{self.base}/object/list/{BUCKET}",
+            json={"prefix": "answers", "limit": 1000},
+            timeout=TIMEOUT,
+        )
+        listing.raise_for_status()
+        rows = []
+        for entry in listing.json():
+            if not entry["name"].endswith(".json"):
+                continue
+            person = json.loads(self._get(f"answers/{entry['name']}"))
+            rows += [
+                {
+                    "name": person["name"],
+                    "question_id": question_id,
+                    "text": answer.get("text", ""),
+                    "file_id": answer.get("file_id", ""),
+                }
+                for question_id, answer in person["answers"].items()
+            ]
+        return rows
 
     def upsert(self, name: str, question_id: str, text: str, file_id: str) -> None:
-        """Write one answer, replacing the row of the same person and question if it exists."""
-        values = [[name, question_id, text, file_id, datetime.now(UTC).isoformat()]]
-        key = name_key(name)
-        for index, row in enumerate(self.rows(), start=2):
-            if name_key(str(row["name"])) == key and row["question_id"] == question_id:
-                self.sheet.update(range_name=f"A{index}:E{index}", values=values)
-                return
-        self.sheet.append_row(values[0], value_input_option="RAW")
+        """Write one answer, replacing the earlier answer of the same person and question."""
+        person = self._person(name)
+        person["answers"][question_id] = {
+            "text": text,
+            "file_id": file_id,
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
+        body = json.dumps(person, ensure_ascii=False).encode()
+        self._put(self._answers_path(name), body, "application/json")
 
     def upload(self, data: bytes, filename: str) -> str:
-        """Upload a shrunk photo into the Drive folder and return its file id."""
-        media = MediaIoBaseUpload(io.BytesIO(shrink(data)), mimetype="image/jpeg")
-        body = {"name": filename, "parents": [self.folder_id]}
-        return (
-            self.drive.files()
-            .create(body=body, media_body=media, fields="id")
-            .execute()["id"]
-        )
+        """Store a shrunk photo and return its path, which serves as its file id."""
+        path = f"photos/{uuid.uuid4().hex}.jpg"
+        self._put(path, shrink(data), "image/jpeg")
+        return path
 
     def download(self, file_id: str) -> bytes:
         """Bytes of one photo."""
-        return self.drive.files().get_media(fileId=file_id).execute()
+        return self._get(file_id)
