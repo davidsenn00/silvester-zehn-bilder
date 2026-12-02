@@ -8,10 +8,12 @@ from datetime import date
 
 import streamlit as st
 
+import style
 from questions import QUESTIONS
 from storage import Store, name_key
 
 st.set_page_config(page_title="Unser Jahr in zehn Bildern", layout="centered")
+style.apply()
 
 
 @st.cache_resource
@@ -54,13 +56,8 @@ def people() -> dict[str, dict[str, dict]]:
 
 
 def login() -> None:
-    st.caption(f"Silvester {date.today().year}")
-    st.title("Unser Jahr in zehn Bildern")
-    st.write(
-        "Zehn Fragen, zehn Fotos, pro Foto ein Satz. Jeder füllt das für sich aus, "
-        "und an Silvester schauen wir alles gemeinsam an."
-    )
-    with st.form("login"):
+    style.hero(date.today().year)
+    with st.container(border=True), st.form("login"):
         name = st.text_input("Dein Name", max_chars=40)
         password = st.text_input("Passwort", type="password")
         if st.form_submit_button("Los geht's", type="primary"):
@@ -74,13 +71,16 @@ def login() -> None:
                 st.error("Bitte gib deinen Namen ein.")
             else:
                 st.error("Das Passwort stimmt nicht.")
-    with st.expander("Die zehn Fragen"):
-        for number, question in enumerate(QUESTIONS, start=1):
-            st.markdown(f"**{number:02d}** {question['label']}  \n{question['hint']}")
+    with st.container(border=True):
+        st.subheader("Die zehn Fragen")
+        style.html(
+            '<p class="sub">Ein Foto pro Frage. Handyfoto, Screenshot oder '
+            "Bildschirmfoto, alles zählt.</p>" + style.question_list(QUESTIONS)
+        )
 
 
 def answer_page(name: str) -> None:
-    st.header(f"Deine zehn Bilder, {name}")
+    st.header("Deine zehn Bilder")
     mine = answers_of(name)
     done = sum(is_answered(mine.get(q["id"])) for q in QUESTIONS)
     st.progress(done / len(QUESTIONS), text=f"{done} von {len(QUESTIONS)} beantwortet")
@@ -93,8 +93,7 @@ def answer_page(name: str) -> None:
         for number, question in enumerate(QUESTIONS, start=1):
             current = mine.get(question["id"], {})
             with st.container(border=True):
-                st.markdown(f"**{number:02d}  {question['label']}**")
-                st.caption(question["hint"])
+                style.question_head(number, question)
                 left, right = st.columns([1, 2])
                 with left:
                     if current.get("file_id"):
@@ -146,10 +145,7 @@ def overview_page() -> None:
     for person, rows in sorted(everyone.items()):
         done = sum(is_answered(rows.get(q["id"])) for q in QUESTIONS)
         with st.container(border=True):
-            status = "Fertig" if done == len(QUESTIONS) else "Offen"
-            st.markdown(
-                f"**{person}**: {done} von {len(QUESTIONS)} beantwortet, {status}"
-            )
+            style.person_line(person, done, len(QUESTIONS))
             thumbs = st.columns(len(QUESTIONS))
             for column, question in zip(thumbs, QUESTIONS):
                 row = rows.get(question["id"])
@@ -193,16 +189,13 @@ def show_page() -> None:
     index = min(st.session_state.get("slide", 0), len(items) - 1)
     number, question, person, row = items[index]
 
-    st.subheader(f"{number:02d}  {question['label']}")
-    st.caption(f"{index + 1} / {len(items)}")
+    style.slide_text(number, question, index, len(items))
     if row["file_id"]:
         st.image(photo(row["file_id"]), width="stretch")
     else:
         st.write("Kein Foto, nur Worte.")
     hidden = guess and not st.session_state.get("revealed", False)
-    st.markdown(f"### {'Wer war das?' if hidden else person}")
-    if str(row["text"]).strip():
-        st.write(str(row["text"]).strip())
+    style.slide_caption(person, hidden, str(row["text"]).strip())
 
     back, reveal, forward = st.columns(3)
     if back.button("Zurück", width="stretch", disabled=index == 0):
